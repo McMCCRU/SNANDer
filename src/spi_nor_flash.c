@@ -77,6 +77,16 @@
 
 #define udelay(x)			usleep(x)
 
+/* On the W25Q40CL, bit 5 of Status Register 1 is the
+ * TB (Top/Bottom protection) bit, not an erase/program error flag.
+ */
+#define F_HAS_NO_EPE			0x0001
+
+/* The Winbond W25Q40CL datasheet requires WREN before both status-register
+ * writes and chip erase.
+ */
+#define F_UNPROTECT_BEFORE_WREN		0x0002
+
 struct chip_info {
 	char		*name;
 	u8		id;
@@ -84,6 +94,7 @@ struct chip_info {
 	unsigned long	sector_size;
 	unsigned int	n_sectors;
 	char		addr4b;
+	u32		flags;
 };
 
 struct chip_info *spi_chip_info;
@@ -129,6 +140,7 @@ static inline int snor_unprotect(void)
 		sr = 0;
 		snor_write_sr(&sr);
 	}
+
 	return 0;
 }
 
@@ -140,6 +152,11 @@ static int snor_wait_ready(int sleep_ms)
 {
 	int count;
 	int sr = 0;
+	int busy_mask = SR_WIP | SR_EPE | SR_WEL;
+
+	/* check for EPE quirk */
+	if (spi_chip_info->flags & F_HAS_NO_EPE)
+		busy_mask = SR_WIP | SR_WEL;
 
 	/* one chip guarantees max 5 msec wait here after page writes,
 	 * but potentially three seconds (!) after page erase.
@@ -147,7 +164,7 @@ static int snor_wait_ready(int sleep_ms)
 	for (count = 0; count < ((sleep_ms + 1) * 1000); count++) {
 		if ((snor_read_sr((u8 *)&sr)) < 0)
 			break;
-		else if (!(sr & (SR_WIP | SR_EPE | SR_WEL))) {
+		else if (!(sr & busy_mask)) {
 			return 0;
 		}
 		udelay(500);
@@ -275,20 +292,39 @@ static int snor_erase_sector(unsigned long offset)
 
 static int full_erase_chip(void)
 {
+	int ret;
+
+
 	timer_start();
+
 	/* Wait until finished previous write command. */
 	if (snor_wait_ready(3))
 		return -1;
 
-	/* Send write enable, then erase commands. */
-	snor_write_enable();
-	snor_unprotect();
+	if (spi_chip_info->flags & F_UNPROTECT_BEFORE_WREN) {
+		/* Send unprotect, then send write enable and erase commands */
+		printf("QUIRK: unprotect before WREN\n");
+		if (snor_unprotect() < 0)
+			return -1;
+		snor_write_enable();
+	} else {
+		/* DEFAULT:
+		 * Send write enable, then unprotect and erase commands. */
+		snor_write_enable();
+		if (snor_unprotect() < 0)
+			return -1;
+	}
 
 	SPI_CONTROLLER_Chip_Select_Low();
 	SPI_CONTROLLER_Write_One_Byte(OPCODE_BE1);
 	SPI_CONTROLLER_Chip_Select_High();
 
-	snor_wait_ready(950);
+	ret = snor_wait_ready(950);
+	if(ret) {
+		printf("DEBUG: erase wait error = %d\n", ret);
+		return -1;
+	}
+
 	snor_write_disable();
 	timer_end();
 
@@ -361,6 +397,7 @@ static struct chip_info chips_data [] = {
 	{ "W25Q20CL",		0xef, 0x40120000, 64 * 1024, 4,   0 },
 	{ "W25Q20BW",		0xef, 0x50120000, 64 * 1024, 4,   0 },
 	{ "W25Q20EW",		0xef, 0x60120000, 64 * 1024, 4,   0 },
+	{ "W25Q40CL",		0xef, 0x40130000, 64 * 1024, 8,   0,	F_HAS_NO_EPE | F_UNPROTECT_BEFORE_WREN },
 	{ "W25Q80",		0xef, 0x50140000, 64 * 1024, 16,  0 },
 	{ "W25Q80BL",		0xef, 0x40140000, 64 * 1024, 16,  0 },
 	{ "W25Q16JQ",		0xef, 0x40150000, 64 * 1024, 32,  0 },
